@@ -38,7 +38,9 @@ from PySide6.QtWidgets import (
 )
 
 # ── 天文周期常数 ─────────────────────────────────────────────────────────────
-ROTATION_SECONDS = 86164.0905          # 地球自转恒星日 (23h 56m 4.09s)
+SOLAR_DAY_SECONDS = 86400.0            # 本地自然太阳日 (24h = 86400s)
+SIDEREAL_DAY_SECONDS = 86164.0905      # 地球自转恒星日 (23h 56m 4.09s)
+ROTATION_SECONDS = SIDEREAL_DAY_SECONDS
 ORBIT_SECONDS = 365.24219 * 86400.0    # 地球公转回归年 (365.24219d)
 ORBIT_EPOCH = datetime(2000, 3, 20, 7, 35, tzinfo=timezone.utc)  # J2000 春分点为公转 0° 参考
 J2000_EPOCH = datetime(2000, 1, 1, 12, 0, tzinfo=timezone.utc)
@@ -67,15 +69,31 @@ SOLAR_TERMS = [
 ]
 
 
-def earth_progress(now: datetime | None = None) -> tuple[float, float, float]:
-    """返回 (自转进度 0..1, 公转进度 0..1, J2000 至今恒星日圈数)."""
-    now = now or datetime.now(timezone.utc)
-    # 自转进度：以本地自然日或 UTC 恒星节律展示，采用当前时刻在恒星日周期内的精确相位，
-    # 并让 UTC 00:00 对齐当日参考起点，既忠于恒星日 86164.09s 又能直观感知昼夜流转
-    midnight_utc = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    spin = ((now - midnight_utc).total_seconds() / ROTATION_SECONDS) % 1.0
-    orbit = ((now - ORBIT_EPOCH).total_seconds() / ORBIT_SECONDS) % 1.0
-    total_rotations = (now - J2000_EPOCH).total_seconds() / ROTATION_SECONDS
+def earth_progress(now: datetime | None = None, spin_mode: str = "local_solar") -> tuple[float, float, float]:
+    """返回 (自转进度 0..1, 公转进度 0..1, J2000 至今恒星日圈数).
+
+    spin_mode:
+    - "local_solar"（默认）：按用户本地时区当日 00:00 起点、24 小时（86400 秒自然太阳日）计算，
+      如本地 16:00 显示 66.7%，避免恒星日每天 23:56 提前归零两次的反直觉现象；
+    - "utc_sidereal"：按当日 UTC 00:00 起点与恒星日（86164.0905 秒）计算。
+    """
+    if now is None:
+        now_utc = datetime.now(timezone.utc)
+    elif now.tzinfo is None:
+        now_utc = now.astimezone().astimezone(timezone.utc)
+    else:
+        now_utc = now.astimezone(timezone.utc)
+
+    if spin_mode == "utc_sidereal":
+        midnight_utc = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
+        spin = ((now_utc - midnight_utc).total_seconds() / SIDEREAL_DAY_SECONDS) % 1.0
+    else:
+        now_local = now_utc.astimezone()
+        midnight_local = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+        spin = max(0.0, min(1.0, (now_local - midnight_local).total_seconds() / SOLAR_DAY_SECONDS))
+
+    orbit = ((now_utc - ORBIT_EPOCH).total_seconds() / ORBIT_SECONDS) % 1.0
+    total_rotations = (now_utc - J2000_EPOCH).total_seconds() / SIDEREAL_DAY_SECONDS
     return spin, orbit, total_rotations
 
 
@@ -494,8 +512,9 @@ class ZenPopupPanel(QWidget):
         p.drawPath(path)
 
         now_utc = datetime.now(timezone.utc)
-        now_local = datetime.now()
-        spin_r, orbit_r, total_rot = earth_progress(now_utc)
+        now_local = now_utc.astimezone()
+        spin_mode = getattr(self.controller, "spin_mode", "local_solar")
+        spin_r, orbit_r, total_rot = earth_progress(now_utc, spin_mode=spin_mode)
         term = current_solar_term(orbit_r)
 
         # 标题与节气状态
@@ -581,10 +600,11 @@ class ZenPopupPanel(QWidget):
         )
 
         # 双指标极简进度条卡片 (自转 & 公转)
+        spin_label = "自转 · 本地太阳日" if spin_mode != "utc_sidereal" else "自转 · UTC 恒星日"
         self._draw_metric_row(
             p,
             y=252,
-            label="自转 · 恒星日",
+            label=spin_label,
             sub=f"{spin_r * 360.0:05.1f}°  ·  约 465 m/s 赤道线速",
             pct=spin_r,
             accent=ZEN_CYAN,
@@ -684,6 +704,10 @@ class TaskbarEarthClockWidget(QWidget):
         self.custom_compact: bool = cfg.get("custom_compact", True)
         self.lock_position: bool = cfg.get("lock_position", False)
         self.restore_on_exit: bool = cfg.get("restore_on_exit", False)
+        # 自转口径："local_solar" 本地太阳日（默认，本地 00:00 起点，24h=86400s） / "utc_sidereal" UTC 恒星日
+        self.spin_mode: str = cfg.get("spin_mode", "local_solar")
+        if self.spin_mode not in ("local_solar", "utc_sidereal"):
+            self.spin_mode = "local_solar"
 
         # 鼠标按住左右拖拽状态
         self._drag_pressed = False
@@ -745,6 +769,7 @@ class TaskbarEarthClockWidget(QWidget):
                 "custom_compact": self.custom_compact,
                 "lock_position": self.lock_position,
                 "restore_on_exit": self.restore_on_exit,
+                "spin_mode": self.spin_mode,
             }
             self.config_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         except Exception:
@@ -845,6 +870,23 @@ class TaskbarEarthClockWidget(QWidget):
 
         self.menu.addSeparator()
 
+        spin_group = QActionGroup(self)
+        self.act_spin_local = QAction("自转口径：本地时间太阳日（本地 00:00 起点 · 24h，默认）", self)
+        self.act_spin_local.setCheckable(True)
+        self.act_spin_local.setChecked(self.spin_mode == "local_solar")
+        self.act_spin_local.triggered.connect(lambda: self._set_spin_mode("local_solar"))
+        spin_group.addAction(self.act_spin_local)
+        self.menu.addAction(self.act_spin_local)
+
+        self.act_spin_utc = QAction("自转口径：UTC 恒星日（UTC 00:00 起点 · 23h56m04s）", self)
+        self.act_spin_utc.setCheckable(True)
+        self.act_spin_utc.setChecked(self.spin_mode == "utc_sidereal")
+        self.act_spin_utc.triggered.connect(lambda: self._set_spin_mode("utc_sidereal"))
+        spin_group.addAction(self.act_spin_utc)
+        self.menu.addAction(self.act_spin_utc)
+
+        self.menu.addSeparator()
+
         self.act_restore_exit = QAction("退出程序时恢复系统时间显示", self)
         self.act_restore_exit.setCheckable(True)
         self.act_restore_exit.setChecked(self.restore_on_exit)
@@ -865,6 +907,19 @@ class TaskbarEarthClockWidget(QWidget):
         self.act_custom.setChecked(self.layout_style == "custom")
         self.act_compact_toggle.setChecked(self.custom_compact)
         self.act_lock.setChecked(self.lock_position)
+        self.act_spin_local.setChecked(self.spin_mode == "local_solar")
+        self.act_spin_utc.setChecked(self.spin_mode == "utc_sidereal")
+
+    def _set_spin_mode(self, mode: str):
+        if mode not in ("local_solar", "utc_sidereal"):
+            return
+        self.spin_mode = mode
+        self._sync_menu_checks()
+        self._save_config()
+        self._update_tray_status()
+        self.update()
+        if self.popup.isVisible():
+            self.popup.update()
 
     def _set_layout_style(self, style: str):
         self.layout_style = style
@@ -987,11 +1042,12 @@ class TaskbarEarthClockWidget(QWidget):
 
     def _update_tray_status(self):
         now_utc = datetime.now(timezone.utc)
-        spin_r, orbit_r, _ = earth_progress(now_utc)
+        spin_r, orbit_r, _ = earth_progress(now_utc, spin_mode=self.spin_mode)
         term = current_solar_term(orbit_r)
+        mode_tag = "本地太阳日" if self.spin_mode == "local_solar" else "UTC 恒星日"
         self.tray.setIcon(self._render_tray_qicon((spin_r + self.visual_spin_phase) % 1.0, orbit_r))
         self.tray.setToolTip(
-            f"地球此刻 · 节律近{term}\n自转 {spin_r * 100:.2f}%  |  公转 {orbit_r * 100:.2f}%"
+            f"地球此刻 · 节律近{term}\n自转（{mode_tag}） {spin_r * 100:.2f}%  |  公转 {orbit_r * 100:.2f}%"
         )
 
     def toggle_popup(self):
@@ -1116,7 +1172,7 @@ class TaskbarEarthClockWidget(QWidget):
 
         w, h = float(self.width()), float(self.height())
         now_utc = datetime.now(timezone.utc)
-        spin_r, orbit_r, _ = earth_progress(now_utc)
+        spin_r, orbit_r, _ = earth_progress(now_utc, spin_mode=self.spin_mode)
 
         is_compact_slot = self._is_compact_appearance()
 
