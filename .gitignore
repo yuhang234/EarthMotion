@@ -1,0 +1,13 @@
+# Build & PyInstaller outputs
+build/
+dist/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.exe
+
+# Local runtime state
+earth_motion_config.json
+.DS_Store
+Thumbs.db
